@@ -224,8 +224,15 @@ static int register_listener(struct listener *l)
 
 int main(int argc, char **argv)
 {
-	(void)argv;
-	if (argc != 1 || geteuid() || prctl(PR_SET_DUMPABLE, 0))
+	bool rpmb_only = false;
+	const char *env_rpmb = getenv("QSEECOM_RPMB_ONLY");
+	if (env_rpmb && !strcmp(env_rpmb, "1"))
+		rpmb_only = true;
+	if (argc == 2 && !strcmp(argv[1], "--rpmb-only"))
+		rpmb_only = true;
+	else if (argc != 1)
+		return 2;
+	if (geteuid() || prctl(PR_SET_DUMPABLE, 0))
 		return 2;
 
 	umask(077);
@@ -274,7 +281,8 @@ int main(int argc, char **argv)
 	if (s.rpmb < 0 || fstat(s.rpmb, &st) || !S_ISCHR(st.st_mode))
 		goto done;
 
-	for (unsigned i = 0; i < LISTENERS; i++) {
+	unsigned n_listeners = rpmb_only ? 1u : LISTENERS;
+	for (unsigned i = 0; i < n_listeners; i++) {
 		int reg_err = register_listener(&listeners[i]);
 		if (reg_err) {
 			fprintf(stderr, "qseecom secure storage register listener=%#x err=%d\n",
@@ -283,7 +291,7 @@ int main(int argc, char **argv)
 		}
 	}
 
-	for (unsigned i = 0; i < LISTENERS; i++) {
+	for (unsigned i = 0; i < n_listeners; i++) {
 		if (pthread_create(&listeners[i].thread, NULL, listener_run, &listeners[i]))
 			goto done;
 		listeners[i].started = true;
@@ -292,7 +300,8 @@ int main(int argc, char **argv)
 	if (notify_ready())
 		goto done;
 
-	fprintf(stderr, "QSEECom secure storage ready: %s\n",
+	fprintf(stderr, "QSEECom secure storage ready%s: %s\n",
+		rpmb_only ? " (RPMB-only)" : "",
 		s.authenticated ?
 		"canonical protected-file commit and authenticated RPMB; key programming denied" :
 		"private Linux file overlay; stock persist and RPMB read-only");

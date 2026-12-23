@@ -8,6 +8,7 @@
 #define GOODIX_PROBE_LIBRARY
 #include "goodix-probe.c"
 #include "goodix-storage.h"
+#include "shared-gpfs.h"
 #include "goodix-worker-ops.h"
 #include <signal.h>
 #include <poll.h>
@@ -269,8 +270,9 @@ static int worker_preload(struct worker_device *d,const char *firmware)
     if (d->control<0 || fstat(d->control,&node) || !S_ISCHR(node.st_mode) || node.st_uid ||
         (node.st_mode&077) || ioctl(d->control,TEE_FP_IOC_GET_STATE,&state) || state.version!=1 || state.powered)
         return -EACCES;
+    bool own_gpfs=worker_own_gpfs || !shared_gpfs_active();
     if (storage_start(&d->storage,d->root,d->env,"/var/lib/phonewave-fingerprint/calibration",
-                      "/var/lib/phonewave-fingerprint/templates",worker_own_gpfs)) return -EIO;
+                      "/var/lib/phonewave-fingerprint/templates",own_gpfs)) return -EIO;
     storage_ready=milliseconds();
     if (qcomtee_memory_object_alloc(GOODIX_PRIMARY_ALLOC_SIZE,d->root,&d->primary)) return -ENOMEM;
     memset(qcomtee_memory_object_addr(d->primary),0,GOODIX_PRIMARY_SIZE);
