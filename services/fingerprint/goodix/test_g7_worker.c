@@ -1,0 +1,237 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+#include "goodix-worker-ops.h"
+#include <assert.h>
+#include <errno.h>
+#include <string.h>
+
+struct fake {
+    uint32_t ids[10], count;
+    const char *controls[8];
+    unsigned control_index;
+    unsigned detect, sensor_init, algo_init, capture, read_img, add, enroll_end;
+    unsigned save, post_enroll, cancel, hat, start, group, sleeps, wakes, irq;
+    unsigned fail_target, fail_command;
+    int failure;
+    bool foreign, duplicate, bad_count, missing_hat, reject_hat, unknown_match;
+    bool detect_retry, enroll_end_1072;
+    unsigned add_retry;
+};
+
+static int exchange(void *opaque, uint32_t *p, size_t size)
+{
+    struct fake *f = opaque;
+    assert(goodix_wire_valid(p, size));
+    if (p[1] == f->fail_target && p[2] == f->fail_command) return f->failure;
+
+    if (p[1] == 1002 && p[2] == 8) { f->sleeps++; return 0; }
+    if (p[1] == 1002 && p[2] == 9) { f->wakes++; return 0; }
+    if (p[1] == 1002 && p[2] == 1) {
+        f->detect++;
+        assert(!strcmp((char *)p + 0x40, "normal"));
+        if (f->detect_retry && f->detect == 1) return 1112;
+        p[12] = 0x5610; p[13] = 1; p[14] = 0x4c; p[15] = 0x50;
+        return 0;
+    }
+    if (p[1] == 1002 && p[2] == 2) {
+        f->sensor_init++;
+        assert(size == 0x668 && p[0x550 / 4] == 0x0du);
+        return 0;
+    }
+    if (p[1] == 1001 && p[2] == 0) { f->algo_init++; return 0; }
+    if (p[1] == 1002 && p[2] == 5) { f->irq++; p[12] = 0; return 0; }
+
+    if (p[1] == 1000 && p[2] == 0) {
+        f->group++;
+        assert(p[12] == GOODIX_NATIVE_GROUP);
+        assert(!strcmp((char *)p + 0x34, "/data/vendor/goodix"));
+        return 0;
+    }
+    if (p[1] == 1000 && p[2] == 7) {
+        p[12] = f->bad_count ? 11 : f->count;
+        for (unsigned i = 0; i < f->count; i++) {
+            p[0x34 / 4 + i] = f->foreign ? 0 : GOODIX_NATIVE_GROUP;
+            p[0x5c / 4 + i] = f->duplicate ? f->ids[0] : f->ids[i];
+        }
+        return 0;
+    }
+    if (p[1] == 1000 && p[2] == 6) {
+        assert(p[12] == GOODIX_NATIVE_GROUP && p[13] != 0);
+        bool found = false;
+        for (unsigned i = 0; i < f->count; i++) {
+            if (f->ids[i] == p[13]) {
+                memmove(f->ids + i, f->ids + i + 1, (f->count - i - 1) * 4);
+                f->count--;
+                found = true;
+                break;
+            }
+        }
+        assert(found);
+        return 0;
+    }
+    if (p[1] == 1000 && p[2] == 2) {
+        uint64_t v = 1234;
+        memcpy((char *)p + 0x30, &v, 8);
+        return 0;
+    }
+    if (p[1] == 1000 && p[2] == 3) {
+        f->start++;
+        assert(p[12] == GOODIX_NATIVE_GROUP && ((uint8_t *)p)[0x34] == 0);
+        for (unsigned i = 0; i < GOODIX_HAT_SIZE; i++)
+            assert(((uint8_t *)p)[0x35 + i] == 0xaa);
+        return f->reject_hat ? 1059 : 0;
+    }
+    if (p[1] == 1000 && p[2] == 1) {
+        assert(p[12] == GOODIX_NATIVE_GROUP);
+        return 0;
+    }
+    if (p[1] == 1002 && p[2] == 3) {
+        f->capture++;
+        assert(p[12] == 0 && (p[13] == 1 || p[13] == 2));
+        return 0;
+    }
+    if (p[1] == 1002 && p[2] == 101) {
+        f->read_img++;
+        assert(f->read_img == f->capture);
+        return 0;
+    }
+    if (p[1] == 1001 && p[2] == 1) {
+        f->add++;
+        if (f->add_retry && f->add == 1) return f->add_retry;
+        p[12] = GOODIX_NATIVE_GROUP;
+        p[13] = 77;
+        uint16_t remaining = 0;
+        memcpy((char *)p + 0x3c, &remaining, 2);
+        return 0;
+    }
+    if (p[1] == 1001 && p[2] == 108) {
+        f->enroll_end++;
+        assert(p[12] == GOODIX_NATIVE_GROUP && p[13] == 77);
+        return f->enroll_end_1072 ? 1072 : 0;
+    }
+    if (p[1] == 1001 && p[2] == 2) {
+        p[0x40 / 4] = GOODIX_NATIVE_GROUP;
+        p[0x44 / 4] = f->unknown_match ? 999 : f->ids[0];
+        memset((char *)p + 0x50, 0xbb, GOODIX_HAT_SIZE);
+        return 0;
+    }
+    if (p[1] == 1000 && p[2] == 9) {
+        f->save++;
+        assert(f->enroll_end == 1 && !f->cancel);
+        assert(p[12] == GOODIX_NATIVE_GROUP && p[13] == 77);
+        f->ids[f->count++] = 77;
+        return 0;
+    }
+    if (p[1] == 1000 && p[2] == 8) { f->cancel++; return 0; }
+    if (p[1] == 1000 && p[2] == 4) { f->post_enroll++; return 0; }
+    return 0;
+}
+
+static int control(void *opaque, char *line, size_t capacity, int timeout)
+{
+    struct fake *f = opaque;
+    (void)timeout;
+    assert(f->control_index < 8);
+    const char *command = f->controls[f->control_index++];
+    if (!command) return -ECANCELED;
+    assert(strlen(command) < capacity);
+    strcpy(line, command);
+    return 0;
+}
+
+static int hat(void *opaque, uint8_t token[GOODIX_HAT_SIZE])
+{
+    struct fake *f = opaque;
+    f->hat++;
+    if (f->missing_hat) return -ENOKEY;
+    memset(token, 0xaa, GOODIX_HAT_SIZE);
+    return 0;
+}
+
+static struct goodix_worker worker(struct fake *f, FILE *records)
+{
+    return (struct goodix_worker){
+        .context = f,
+        .exchange = exchange,
+        .control = control,
+        .hat = hat,
+        .records = records,
+        .project = "ferrari",
+    };
+}
+
+int main(void)
+{
+    FILE *records = tmpfile();
+    assert(records);
+
+    struct fake f = {.detect_retry = true};
+    struct goodix_worker w = worker(&f, records);
+    assert(!goodix_worker_prepare(&w) && w.initialized && w.sleeping && w.calibration_state == 1);
+    assert(f.detect == 2 && f.sensor_init == 1 && f.algo_init == 1 && f.wakes == 1 && f.sleeps == 1);
+
+    f = (struct fake){.fail_target = 1002, .fail_command = 1, .failure = 1004};
+    w = worker(&f, records);
+    assert(goodix_worker_prepare(&w) == 1004 && !w.initialized);
+    puts("PASS: G7 prepare, 0x458 detect retry, and FERRIRA_SDC init");
+
+    f = (struct fake){.ids = {11, 12}, .count = 2};
+    w = worker(&f, records);
+    assert(!goodix_worker_operate(&w, "list", 0) && w.count == 2);
+    assert(!goodix_worker_operate(&w, "delete", 11) && w.count == 1 && w.ids[0] == 12);
+    assert(goodix_worker_operate(&w, "delete", 0) == -ENOENT);
+    assert(goodix_worker_operate(&w, "delete", 999) == -ENOENT);
+    for (unsigned bad = 0; bad < 3; bad++) {
+        f = (struct fake){.ids = {11, 12}, .count = 2};
+        f.foreign = bad == 0;
+        f.duplicate = bad == 1;
+        f.bad_count = bad == 2;
+        w = worker(&f, records);
+        assert(goodix_worker_database(&w) == -EPROTO);
+    }
+    puts("PASS: G7 database, enumeration validation, and template deletion");
+
+    f = (struct fake){.missing_hat = true};
+    w = worker(&f, records);
+    assert(goodix_worker_operate(&w, "enroll", 0) == -ENOKEY && !f.start && !f.capture && !f.save && f.post_enroll == 1);
+
+    f = (struct fake){.reject_hat = true};
+    w = worker(&f, records);
+    assert(goodix_worker_operate(&w, "enroll", 0) == 1059 && f.start == 1 && !f.capture && !f.save && f.post_enroll == 1);
+
+    f = (struct fake){0};
+    w = worker(&f, records);
+    assert(!goodix_worker_operate(&w, "check-enroll", 0) && f.start == 1 && !f.capture && !f.save && f.cancel == 1 && f.post_enroll == 1);
+    puts("PASS: G7 HAT authorization and check-enroll");
+
+    f = (struct fake){.controls = {"capture", "finish"}, .add_retry = 1013, .enroll_end_1072 = true};
+    w = worker(&f, records);
+    assert(!goodix_worker_operate(&w, "enroll", 0) && w.identifier == 77 && f.capture == 2 && f.read_img == 2 && f.add == 2 && f.enroll_end == 1 && f.save == 1 && f.cancel == 1 && f.post_enroll == 1 && w.sleeping);
+    puts("PASS: G7 enrollment capture+read, settle retry, enrollEnd(1072), and save");
+
+    f = (struct fake){.count = 1, .ids = {11}, .controls = {"capture", "finish"}};
+    w = worker(&f, records);
+    assert(!goodix_worker_operate(&w, "verify", 0) && w.identifier == 11 && !w.code && f.capture == 1 && f.read_img == 1 && f.cancel == 1 && w.sleeping);
+
+    f = (struct fake){.count = 1, .ids = {11}, .unknown_match = true, .controls = {"capture", "finish"}};
+    w = worker(&f, records);
+    assert(goodix_worker_operate(&w, "verify", 0) == -EPROTO && !w.identifier);
+
+    f = (struct fake){.count = 1, .ids = {11}, .fail_target = 1001, .fail_command = 2, .failure = 1008, .controls = {"capture", "rest"}};
+    w = worker(&f, records);
+    assert(goodix_worker_operate(&w, "verify", 0) == -ECANCELED && w.resting && f.cancel == 1 && w.sleeping && !w.code);
+    puts("PASS: G7 verification match, unknown-ID rejection, and restable miss");
+
+    f = (struct fake){0};
+    w = worker(&f, records);
+    w.initialized = w.sleeping = true;
+    assert(!goodix_worker_irq(&w) && f.irq == 1 && w.sleeping);
+
+    uint32_t unsafe[12] = {0, 1010, 1};
+    assert(!goodix_wire_valid(unsafe, sizeof(unsafe)));
+    uint32_t short_pkt[8] = {0, 1000, 8};
+    assert(!goodix_wire_valid(short_pkt, sizeof(short_pkt)));
+    puts("PASS: G7 IRQ handling and wire validation");
+
+    fclose(records);
+    return 0;
+}

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* UFF1/UFW1 child interface; the TA packets are the ops layer's: the NX809J's
- * (goodix-worker-ops.c) or the optical SZ app's (goodix-sz-ops.c).
+ * (goodix-worker-ops.c), the optical SZ app's (goodix-sz-ops.c), or the
+ * optical G7 / Delmar app's (goodix-g7-ops.c).
  * stdout carries records only. No images, HATs or key bytes are logged. */
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -66,14 +67,30 @@ static int worker_exchange(void *opaque,uint32_t *packet,size_t size)
     worker_heartbeat();
     if (!goodix_wire_valid(packet,size) || size>GOODIX_PRIMARY_SIZE) return -EPROTO;
     uint32_t request[16]={0},request_out[16]={0},response[16]={0};
-    uint32_t offsets[4]={0},is64=1;
     void *mapping=qcomtee_memory_object_addr(d->primary);
     memset(mapping,0,GOODIX_PRIMARY_SIZE);memcpy(mapping,packet,size);
+    struct tm date;
+#ifdef GOODIX_ENVELOPE_32
+    /* G7 / Delmar (CaEntry::sendCommand): QSEECom_send_modified_cmd (is64=0),
+     * DMA address at request+0x20, buffer size at +0x24, packet size at +0x04,
+     * sequence at +0x08, and local time-of-day milliseconds at +0x10. */
+    uint32_t offsets[4]={0x20u,0,0,0},is64=0;
+    request[1]=(uint32_t)size;request[2]=++d->sequence;request[9]=GOODIX_PRIMARY_SIZE;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME,&ts) || !localtime_r(&ts.tv_sec,&date)) {
+        explicit_bzero(mapping,GOODIX_PRIMARY_SIZE);return -EIO;
+    }
+    uint64_t ms=((uint64_t)(date.tm_hour*60+date.tm_min)*60+(uint64_t)date.tm_sec)*1000u+
+        (uint64_t)(ts.tv_nsec/1000000);
+    memcpy(request+4,&ms,8);
+#else
+    uint32_t offsets[4]={0},is64=1;
     request[2]=size;request[3]=++d->sequence;
-    time_t now=time(NULL);struct tm date;
+    time_t now=time(NULL);
     if (!localtime_r(&now,&date)) {explicit_bzero(mapping,GOODIX_PRIMARY_SIZE);return -EIO;}
     uint64_t ms=(uint64_t)(now+date.tm_gmtoff/3600*3600)*1000;
     memcpy(request+4,&ms,8);
+#endif
     struct qcomtee_param p[]={in(request,64),in(response,64),in(offsets,16),in(&is64,4),
         out(request_out,64),out(response,64),obj(d->primary),obj(NULL),obj(NULL),obj(NULL)};
     int ret=invoke(d->app,"Goodix worker command",0,p,10);
@@ -172,7 +189,7 @@ static int worker_cleanup(struct worker_device *d)
     int status=0;
     if (d->app) {
         if (d->powered && d->operation.initialized && goodix_worker_sleep(&d->operation)) status=1;
-        if (invoke(d->app,"unload owned goodixfp64",2,NULL,0)) status=1;
+        if (invoke(d->app,"unload owned " GOODIX_TA_NAME,2,NULL,0)) status=1;
         qcomtee_object_refs_dec(d->app);d->app=NULL;
     }
     if (d->control>=0) {
@@ -213,9 +230,9 @@ static int worker_preload(struct worker_device *d,const char *firmware)
     d->loader=open_args[1].object;
     /* A warm worker that just timed out may still be unloading the app. */
     for (int tries=0;;tries++) {
-        char name[]="goodixfp64";uint32_t arch=0;
+        char name[]=GOODIX_TA_NAME;uint32_t arch=0;
         struct qcomtee_param find[]={in(name,sizeof(name)-1),out(&arch,4),newobj()};
-        int present=invoke(d->loader,"lookup goodixfp64",2,find,3);
+        int present=invoke(d->loader,"lookup " GOODIX_TA_NAME,2,find,3);
         if (present==23) break;
         if (present) return -EIO;
         qcomtee_object_refs_dec(find[2].object);

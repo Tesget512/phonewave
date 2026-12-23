@@ -16,17 +16,20 @@
 #include "gpfs_msg.h"
 
 #define GOODIX_TEMPLATE_ROOT "/data/vendor/goodix/"
-/* Factory calibration the trusted apps read from persist's goodix/, served
- * read-only from the calibration copy. One list for every Goodix family, as
- * secure storage serves them all: the NX809J's ultrasonic app, then the
- * optical "SZ" app of the Edge 40 Pro (rtwo), which also reads the base and
- * matrix files through legacy GPFS. A phone's copy holds only its own. */
+/* Factory calibration the trusted apps read from persist's goodix/ or
+ * fingerprint/, served read-only from the calibration copy. One list for
+ * every Goodix family, as secure storage serves them all: the NX809J's
+ * ultrasonic app, the optical "SZ" app of the Edge 40 Pro (rtwo), and the
+ * optical G7 / Delmar app of the Realme GT2 Pro (ferrari). A phone's copy
+ * holds only its own. */
 #define GOODIX_CALIBRATION_NAMES \
     "cali_data_0.so","cali_data_0.so.bak","cali_data_extra_0.so.bak", \
     "cali_data.so","cali_data.so.bak","BMatrix.so","HLBMatrix.so","ExtraBMatrix.so", \
     "caliParamsInfo.so","chartbase.so","midbase.so","midbase.so.bak", \
     "highflesh.so","highflesh.so.bak","extra_cali_data.so","extra_cali_data.so.bak", \
-    "gf_extra_feature.so","gf_cali_uid.so"
+    "gf_extra_feature.so","gf_cali_uid.so", \
+    "gf_cali_0.so","gf_cali_0.so.unlocked","gf_persist.so","gf_persist.so.unlocked", \
+    "gf_pt_data.so","autoCalibrationParams.so"
 #define GOODIX_STORE_LIMIT (4*1024*1024)
 #define GOODIX_STORE_FILES 64
 
@@ -51,7 +54,10 @@ struct goodix_storage {
 static int storage_name(const char *path,char name[80])
 {
     static const char *calibration[]={GOODIX_CALIBRATION_NAMES};
-    static const char *persist[]={"/mnt/vendor/persist/goodix/","/persist/goodix/"};
+    static const char *persist[]={
+        "/mnt/vendor/persist/goodix/","/persist/goodix/",
+        "/mnt/vendor/persist/fingerprint/","/persist/fingerprint/"
+    };
     if (!memchr(path,0,TZ_CM_MAX_NAME_LEN)) {errno=EINVAL;return -1;}
     for (size_t j=0;j<sizeof(persist)/sizeof(*persist);j++) {
         size_t n=strlen(persist[j]);

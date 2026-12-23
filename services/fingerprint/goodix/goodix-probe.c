@@ -25,6 +25,10 @@
 #ifndef GOODIX_HEADER_SIZE
 #define GOODIX_HEADER_SIZE 32
 #endif
+/* The signed trusted app name registered with QSEECom: goodixfp64 by default. */
+#ifndef GOODIX_TA_NAME
+#define GOODIX_TA_NAME "goodixfp64"
+#endif
 
 static struct qcomtee_param in(void *p, size_t n)
 { return (struct qcomtee_param){.attr=QCOMTEE_UBUF_INPUT,.ubuf={p,n}}; }
@@ -80,9 +84,9 @@ static struct qcomtee_object *load(struct qcomtee_object *root,
         offset+=(size_t)n;
     }
     if (memcmp(bytes,"\177ELF\002\001",6)) goto done;
-    char name[]="goodixfp64";
+    char name[]=GOODIX_TA_NAME;
     struct qcomtee_param p[]={in(name,sizeof(name)-1),obj(memory),newobj()};
-    if (!invoke(loader,"load goodixfp64",0,p,3)) app=p[2].object;
+    if (!invoke(loader,"load " GOODIX_TA_NAME,0,p,3)) app=p[2].object;
  done:
     if (memory) qcomtee_memory_object_release(memory);
     close(fd);
@@ -104,17 +108,28 @@ static int command(struct qcomtee_object *root,struct qcomtee_object *app,
 {
     struct qcomtee_object *memory=NULL;
     uint32_t request[16]={0},request_out[16]={0},response[16]={0};
-    /* IQSEEComCompatApp's architecture argument must select ELF64.
-     * A zero here returns service error 1 on this signed application. */
-    uint32_t offsets[4]={0,0,0,0},is64=1;
     int ret=-1;
-    if (size<32 || size>4096 || size%4) return -1;
+    if (size<(size_t)GOODIX_HEADER_SIZE || size>4096 || size%4) return -1;
     if (qcomtee_memory_object_alloc(4096,root,&memory)) return -1;
     void *mapping=qcomtee_memory_object_addr(memory);
     memset(mapping,0,4096);memcpy(mapping,packet,size);
+#ifdef GOODIX_ENVELOPE_32
+    /* G7 / Delmar TA (QSEECom_send_modified_cmd, 32-bit modified offset at +0x20). */
+    uint32_t offsets[4]={0x20u,0,0,0},is64=0;
+    request[1]=(uint32_t)size;request[2]=1;request[9]=4096u;
+    struct timespec ts;struct tm date;
+    if (clock_gettime(CLOCK_REALTIME,&ts) || !localtime_r(&ts.tv_sec,&date)) goto done;
+    uint64_t ms=((uint64_t)(date.tm_hour*60+date.tm_min)*60+(uint64_t)date.tm_sec)*1000u+
+        (uint64_t)(ts.tv_nsec/1000000);
+    memcpy(request+4,&ms,sizeof(ms));
+#else
+    /* IQSEEComCompatApp's architecture argument must select ELF64.
+     * A zero here returns service error 1 on this signed application. */
+    uint32_t offsets[4]={0,0,0,0},is64=1;
     request[2]=(uint32_t)size;request[3]=1;
     uint64_t ms=(uint64_t)time(NULL)*1000;
     memcpy(request+4,&ms,sizeof(ms));
+#endif
     struct qcomtee_param p[]={in(request,64),in(response,64),in(offsets,16),in(&is64,4),
         out(request_out,64),out(response,64),obj(memory),obj(NULL),obj(NULL),obj(NULL)};
     printf("Goodix target=%u command=%u bytes=%zu\n",packet[1],packet[2],size);
@@ -292,14 +307,14 @@ int main(int argc,char **argv)
     if (invoke(env,"open IQSEEComCompatAppLoader",0,open_args,2)) goto done;
     loader=open_args[1].object;
     if (km_status || km_agree) { ret=keymaster(loader,km_agree); goto done; }
-    char name[]="goodixfp64"; uint32_t arch=0;
+    char name[]=GOODIX_TA_NAME; uint32_t arch=0;
     struct qcomtee_param find[]={in(name,sizeof(name)-1),out(&arch,4),newobj()};
-    int status=invoke(loader,"lookup goodixfp64",2,find,3);
+    int status=invoke(loader,"lookup " GOODIX_TA_NAME,2,find,3);
     if (!status) {
-        printf("goodixfp64 already loaded, ELF class=%u\n",arch);
+        printf("%s already loaded, ELF class=%u\n",GOODIX_TA_NAME,arch);
         qcomtee_object_refs_dec(find[2].object);
         if (!transport) { fputs("Existing fingerprint session; refusing to change it\n",stderr); goto done; }
-    } else if (status==23) puts("goodixfp64 not loaded");
+    } else if (status==23) printf("%s not loaded\n",GOODIX_TA_NAME);
     else goto done;
     if (transport) { ret=0; goto done; }
     if (detect) {
