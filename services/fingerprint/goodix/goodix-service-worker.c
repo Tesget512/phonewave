@@ -29,6 +29,17 @@
 #define GOODIX_WARM_SOCKET GOODIX_WARM_DIRECTORY "/verify.sock"
 #define GOODIX_WARM_MS 5000
 #define GOODIX_PRIMARY_SIZE 4096u
+#ifdef GOODIX_ENVELOPE_32
+/* qcomtee_shm_needs_cma() uses CMA (< 4 GiB, 32-bit physical address) strictly
+ * when size > (PAGE_SIZE << MAX_PAGE_ORDER) (4 MiB on 4K-page arm64). Both the
+ * primary command buffer and the 4 MiB carveout buffer require 32-bit physical
+ * addresses for Goodix G7's QSEECom_send_modified_cmd (is64=0) envelope. */
+#define GOODIX_PRIMARY_ALLOC_SIZE (4u * 1024u * 1024u + 4096u)
+#define GOODIX_CARVEOUT_SIZE (4u * 1024u * 1024u)
+#define GOODIX_CARVEOUT_ALLOC_SIZE (4u * 1024u * 1024u + 4096u)
+#else
+#define GOODIX_PRIMARY_ALLOC_SIZE GOODIX_PRIMARY_SIZE
+#endif
 
 static volatile sig_atomic_t worker_stopping;
 static int worker_control_fd=STDIN_FILENO;
@@ -44,6 +55,9 @@ static bool worker_own_gpfs;
 
 struct worker_device {
     struct qcomtee_object *root,*env,*loader,*app,*primary;
+#ifdef GOODIX_ENVELOPE_32
+    struct qcomtee_object *carveout;
+#endif
     struct goodix_storage storage;
     struct goodix_worker operation;
     int control,hat_fd;
@@ -71,11 +85,14 @@ static int worker_exchange(void *opaque,uint32_t *packet,size_t size)
     memset(mapping,0,GOODIX_PRIMARY_SIZE);memcpy(mapping,packet,size);
     struct tm date;
 #ifdef GOODIX_ENVELOPE_32
-    /* G7 / Delmar (CaEntry::sendCommand): QSEECom_send_modified_cmd (is64=0),
-     * DMA address at request+0x20, buffer size at +0x24, packet size at +0x04,
-     * sequence at +0x08, and local time-of-day milliseconds at +0x10. */
-    uint32_t offsets[4]={0x20u,0,0,0},is64=0;
-    request[1]=(uint32_t)size;request[2]=++d->sequence;request[9]=GOODIX_PRIMARY_SIZE;
+    /* G7 / Delmar (CaEntry::sendCommand + tz_app_cmd_handler):
+     * QSEECom_send_modified_cmd (is64=0) patches two 32-bit physical addresses:
+     *   offsets[0] = 0x00 -> request[0] (+0x00): primary command buffer
+     *   offsets[1] = 0x20 -> request[8] (+0x20): 4 MiB carveout buffer
+     * with packet size at +0x04, sequence at +0x08, local time-of-day ms at
+     * +0x10, and carveout size (0x400000) at +0x24. */
+    uint32_t offsets[4]={0x00u,0x20u,0,0},is64=0;
+    request[1]=(uint32_t)size;request[2]=++d->sequence;request[9]=GOODIX_CARVEOUT_SIZE;
     struct timespec ts;
     if (clock_gettime(CLOCK_REALTIME,&ts) || !localtime_r(&ts.tv_sec,&date)) {
         explicit_bzero(mapping,GOODIX_PRIMARY_SIZE);return -EIO;
@@ -83,6 +100,8 @@ static int worker_exchange(void *opaque,uint32_t *packet,size_t size)
     uint64_t ms=((uint64_t)(date.tm_hour*60+date.tm_min)*60+(uint64_t)date.tm_sec)*1000u+
         (uint64_t)(ts.tv_nsec/1000000);
     memcpy(request+4,&ms,8);
+    struct qcomtee_param p[]={in(request,64),in(response,64),in(offsets,16),in(&is64,4),
+        out(request_out,64),out(response,64),obj(d->primary),obj(d->carveout),obj(NULL),obj(NULL)};
 #else
     uint32_t offsets[4]={0},is64=1;
     request[2]=size;request[3]=++d->sequence;
@@ -90,9 +109,9 @@ static int worker_exchange(void *opaque,uint32_t *packet,size_t size)
     if (!localtime_r(&now,&date)) {explicit_bzero(mapping,GOODIX_PRIMARY_SIZE);return -EIO;}
     uint64_t ms=(uint64_t)(now+date.tm_gmtoff/3600*3600)*1000;
     memcpy(request+4,&ms,8);
-#endif
     struct qcomtee_param p[]={in(request,64),in(response,64),in(offsets,16),in(&is64,4),
         out(request_out,64),out(response,64),obj(d->primary),obj(NULL),obj(NULL),obj(NULL)};
+#endif
     int ret=invoke(d->app,"Goodix worker command",0,p,10);
     if (!ret && p[5].ubuf.size!=64) ret=-EPROTO;
     if (!ret) {
@@ -200,6 +219,12 @@ static int worker_cleanup(struct worker_device *d)
     }
     /* Unload the app before unregistering the file services it owns. */
     storage_stop(&d->storage);
+#ifdef GOODIX_ENVELOPE_32
+    if (d->carveout) {
+        explicit_bzero(qcomtee_memory_object_addr(d->carveout),GOODIX_CARVEOUT_SIZE);
+        qcomtee_memory_object_release(d->carveout);d->carveout=NULL;
+    }
+#endif
     if (d->primary) {
         explicit_bzero(qcomtee_memory_object_addr(d->primary),GOODIX_PRIMARY_SIZE);
         qcomtee_memory_object_release(d->primary);d->primary=NULL;
@@ -247,8 +272,12 @@ static int worker_preload(struct worker_device *d,const char *firmware)
     if (storage_start(&d->storage,d->root,d->env,"/var/lib/phonewave-fingerprint/calibration",
                       "/var/lib/phonewave-fingerprint/templates",worker_own_gpfs)) return -EIO;
     storage_ready=milliseconds();
-    if (qcomtee_memory_object_alloc(GOODIX_PRIMARY_SIZE,d->root,&d->primary)) return -ENOMEM;
+    if (qcomtee_memory_object_alloc(GOODIX_PRIMARY_ALLOC_SIZE,d->root,&d->primary)) return -ENOMEM;
     memset(qcomtee_memory_object_addr(d->primary),0,GOODIX_PRIMARY_SIZE);
+#ifdef GOODIX_ENVELOPE_32
+    if (qcomtee_memory_object_alloc(GOODIX_CARVEOUT_ALLOC_SIZE,d->root,&d->carveout)) return -ENOMEM;
+    memset(qcomtee_memory_object_addr(d->carveout),0,GOODIX_CARVEOUT_SIZE);
+#endif
     d->app=load(d->root,d->loader,firmware);
     if (!d->app) return -EIO;
 #ifdef GOODIX_ENVELOPE_32

@@ -110,13 +110,18 @@ static int command(struct qcomtee_object *root,struct qcomtee_object *app,
     uint32_t request[16]={0},request_out[16]={0},response[16]={0};
     int ret=-1;
     if (size<(size_t)GOODIX_HEADER_SIZE || size>4096 || size%4) return -1;
-    if (qcomtee_memory_object_alloc(4096,root,&memory)) return -1;
+#ifdef GOODIX_ENVELOPE_32
+    size_t alloc_size = 4u * 1024u * 1024u + 4096u;
+#else
+    size_t alloc_size = 4096u;
+#endif
+    if (qcomtee_memory_object_alloc(alloc_size,root,&memory)) return -1;
     void *mapping=qcomtee_memory_object_addr(memory);
     memset(mapping,0,4096);memcpy(mapping,packet,size);
 #ifdef GOODIX_ENVELOPE_32
-    /* G7 / Delmar TA (QSEECom_send_modified_cmd, 32-bit modified offset at +0x20). */
-    uint32_t offsets[4]={0x20u,0,0,0},is64=0;
-    request[1]=(uint32_t)size;request[2]=1;request[9]=4096u;
+    /* G7 / Delmar TA (QSEECom_send_modified_cmd, 32-bit address at +0x00). */
+    uint32_t offsets[4]={0x00u,0,0,0},is64=0;
+    request[1]=(uint32_t)size;request[2]=1;
     struct timespec ts;struct tm date;
     if (clock_gettime(CLOCK_REALTIME,&ts) || !localtime_r(&ts.tv_sec,&date)) goto done;
     uint64_t ms=((uint64_t)(date.tm_hour*60+date.tm_min)*60+(uint64_t)date.tm_sec)*1000u+
