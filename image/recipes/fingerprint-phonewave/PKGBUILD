@@ -139,7 +139,7 @@ build() {
   # header, 32-bit modified-cmd QSEECom envelope, and its assembled firmware.
   aarch64-linux-gnu-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread "${deps[@]}" \
     -Iquic-teec/libqcomtee/src -Iminkipc/listeners/libfsservice/{fs,gpfs,cmn} \
-    -DGOODIX_TA_NAME='"goodixfp"' -DGOODIX_HEADER_SIZE=48 -DGOODIX_ENVELOPE_32 -DGOODIX_FIRMWARE_SIZE=12635420 \
+    -DGOODIX_TA_NAME='"goodixfp"' -DGOODIX_HEADER_SIZE=48 -DGOODIX_ENVELOPE_32 -DGOODIX_FIRMWARE_SIZE=0 \
     "$_src"/goodix/{goodix-service-worker,goodix-g7-ops,keymaster-shared-secret,keymaster-wrapped-key,keymaster-qti}.c \
     "$out/libqcomtee.a" "$out/libqcbor.a" -o "$out/goodix-g7-worker"
   # Gatekeeper workers link dynamically against the phone's C library so

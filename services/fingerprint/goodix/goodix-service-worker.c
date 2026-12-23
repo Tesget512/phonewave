@@ -281,13 +281,9 @@ static int worker_preload(struct worker_device *d,const char *firmware)
     d->app=load(d->root,d->loader,firmware);
     if (!d->app) return -EIO;
 #ifdef GOODIX_ENVELOPE_32
-    /* Stock G7 / Delmar HAL (CaEntry::startTap) treats Keymaster HMAC setup as
-     * optional: on SM8450 QTEE, lookup of the Keymaster TA may return service=24
-     * for non-Android clients while sensor init/list/capture remain usable. */
-    if (authentication_setup(d->root,d->loader,d->app))
-        fprintf(stderr,"Goodix G7: keymaster HMAC setup unavailable, continuing\n");
+    if (authentication_setup_with_carveout(d->root,d->loader,d->app,d->carveout)) return -EIO;
 #else
-    if (authentication_setup(d->root,d->loader,d->app)) return -EIO;
+    if (authentication_setup_with_carveout(d->root,d->loader,d->app,NULL)) return -EIO;
 #endif
     app_ready=milliseconds();
     if (start>=0 && storage_ready>=start && app_ready>=storage_ready)
@@ -483,7 +479,9 @@ int main(int argc,char **argv)
     struct stat st;
     if (firmware<0) return 2;
     int invalid=fstat(firmware,&st) || !S_ISREG(st.st_mode) || st.st_uid ||
-        (st.st_mode&022) || st.st_size!=GOODIX_FIRMWARE_SIZE;
+        (st.st_mode&022) ||
+        (GOODIX_FIRMWARE_SIZE ? st.st_size!=GOODIX_FIRMWARE_SIZE
+                              : (st.st_size<64 || st.st_size>32*1024*1024));
     close(firmware);if (invalid) return 2;
     uint32_t identifier=0;
     if (deleting) {

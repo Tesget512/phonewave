@@ -12,7 +12,10 @@
 #define _GNU_SOURCE
 #include "goodix-worker-ops.h"
 #include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* Where this app keeps the template group: the template store's root. */
 #define G7_GROUP_PATH "/data/vendor/goodix"
@@ -27,25 +30,84 @@ static void clear(void *data, size_t size)
     while (size--) *p++ = 0;
 }
 
-/* CustomizedSensor::createInitCmd panel ID at init_cmd + 0x550. */
-static uint32_t panel_id_for_project(const char *project)
+/* Resolve the panel ID at init_cmd + 0x550 from sensor.conf's Project=
+ * (explicit numeric panel ID or stock CustomizedSensor panel name), falling
+ * back to local device configuration (/etc/denial/fingerprint.json panel_name
+ * or devicetree compatible) when Project= is omitted. Never silently guesses
+ * another phone's panel ID. */
+static int panel_id_from_name(const char *project, uint32_t *panel_id)
 {
-    if (!project || !*project || !strcmp(project, "ferrari") ||
-        !strcmp(project, "21631") || !strcmp(project, "FERRIRA_SDC"))
-        return 0x0du;
-    if (!strcmp(project, "AD097_SAMSUNG")) return 0u;
-    if (!strcmp(project, "BD187_SAMSUNG")) return 2u;
-    if (!strcmp(project, "CC151_SAMSUNG")) return 3u;
-    if (!strcmp(project, "CC161_SAMSUNG")) return 4u;
-    if (!strcmp(project, "DD306_SAMSUNG")) return 5u;
-    if (!strcmp(project, "AE009_SAMSUNG")) return 6u;
-    if (!strcmp(project, "AE009_BOE")) return 7u;
-    if (!strcmp(project, "AD119_SAMSUNG")) return 8u;
-    if (!strcmp(project, "RA352_SAMSUNG")) return 9u;
-    if (!strcmp(project, "AA262_SDC")) return 0x0cu;
-    if (!strcmp(project, "AA437_SDC")) return 0x0eu;
-    if (!strcmp(project, "AA439_SDC")) return 0x0fu;
-    return 0x0du;
+    if (!project || !*project) return -EINVAL;
+    char *end = NULL;
+    errno = 0;
+    unsigned long num = strtoul(project, &end, 0);
+    if (!errno && end && end != project && *end == '\0' && num <= 0xffu) {
+        *panel_id = (uint32_t)num;
+        return 0;
+    }
+    if (!strcmp(project, "AD097_SAMSUNG")) { *panel_id = 0u; return 0; }
+    if (!strcmp(project, "BD187_SAMSUNG")) { *panel_id = 2u; return 0; }
+    if (!strcmp(project, "CC151_SAMSUNG")) { *panel_id = 3u; return 0; }
+    if (!strcmp(project, "CC161_SAMSUNG")) { *panel_id = 4u; return 0; }
+    if (!strcmp(project, "DD306_SAMSUNG")) { *panel_id = 5u; return 0; }
+    if (!strcmp(project, "AE009_SAMSUNG")) { *panel_id = 6u; return 0; }
+    if (!strcmp(project, "AE009_BOE"))     { *panel_id = 7u; return 0; }
+    if (!strcmp(project, "AD119_SAMSUNG")) { *panel_id = 8u; return 0; }
+    if (!strcmp(project, "RA352_SAMSUNG")) { *panel_id = 9u; return 0; }
+    if (!strcmp(project, "AA262_SDC"))     { *panel_id = 0x0cu; return 0; }
+    if (!strcmp(project, "FERRIRA_SDC") || !strcmp(project, "ferrari") ||
+        !strcmp(project, "21631") || !strcmp(project, "samsung,s6e3hc3")) {
+        *panel_id = 0x0du;
+        return 0;
+    }
+    if (!strcmp(project, "AA437_SDC"))     { *panel_id = 0x0eu; return 0; }
+    if (!strcmp(project, "AA439_SDC"))     { *panel_id = 0x0fu; return 0; }
+    return -EINVAL;
+}
+
+static int panel_id_from_local_config(uint32_t *panel_id)
+{
+    char buf[4096];
+    int fd = open("/etc/denial/fingerprint.json", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n > 0) {
+            buf[n] = '\0';
+            const char *key = strstr(buf, "\"panel_name\"");
+            const char *colon = key ? strchr(key + 12, ':') : NULL;
+            const char *q1 = colon ? strchr(colon, '"') : NULL;
+            const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
+            if (q1 && q2 && (size_t)(q2 - q1 - 1) < 64) {
+                char panel[64];
+                size_t len = (size_t)(q2 - q1 - 1);
+                memcpy(panel, q1 + 1, len);
+                panel[len] = '\0';
+                if (!panel_id_from_name(panel, panel_id)) return 0;
+            }
+        }
+    }
+    fd = open("/sys/firmware/devicetree/base/compatible", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n > 0) {
+            buf[n] = '\0';
+            for (ssize_t off = 0; off < n; ) {
+                const char *entry = buf + off;
+                size_t len = strlen(entry);
+                if (!strcmp(entry, "realme,ferrari")) { *panel_id = 0x0du; return 0; }
+                off += (ssize_t)len + 1;
+            }
+        }
+    }
+    return -EINVAL;
+}
+
+static int resolve_panel_id(const char *project, uint32_t *panel_id)
+{
+    if (project && *project) return panel_id_from_name(project, panel_id);
+    return panel_id_from_local_config(panel_id);
 }
 
 int goodix_wire_valid(const uint32_t *p, size_t size)
@@ -60,7 +122,7 @@ int goodix_wire_valid(const uint32_t *p, size_t size)
         case 4: case 8: return size == 0x30;
         case 6: return size == 0x110;
         case 7: return size == 0x108;
-        case 10: return size == 0x130;
+        case 10: return size == 0x1b0;
         default: return 0;
         }
     }
@@ -134,8 +196,10 @@ int goodix_worker_prepare(struct goodix_worker *w)
     if (!ret && !(detect[12] | detect[13] | detect[14] | detect[15])) ret = -ENODEV;
     clear(detect, sizeof(detect));
 
+    uint32_t panel_id = 0;
+    if (!ret) ret = resolve_panel_id(w->project, &panel_id);
     uint32_t sensor[0x668 / 4] = {0, 1002, 2};
-    sensor[0x550 / 4] = panel_id_for_project(w->project);
+    sensor[0x550 / 4] = panel_id;
     if (!ret) ret = send_packet(w, sensor, sizeof(sensor));
     clear(sensor, sizeof(sensor));
 

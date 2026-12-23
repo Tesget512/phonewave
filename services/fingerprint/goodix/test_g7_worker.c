@@ -12,6 +12,7 @@ struct fake {
     unsigned save, post_enroll, cancel, hat, start, group, sleeps, wakes, irq;
     unsigned fail_target, fail_command;
     int failure;
+    uint32_t expected_panel_id;
     bool foreign, duplicate, bad_count, missing_hat, reject_hat, unknown_match;
     bool detect_retry, enroll_end_1072;
     unsigned add_retry;
@@ -34,7 +35,7 @@ static int exchange(void *opaque, uint32_t *p, size_t size)
     }
     if (p[1] == 1002 && p[2] == 2) {
         f->sensor_init++;
-        assert(size == 0x668 && p[0x550 / 4] == 0x0du);
+        assert(size == 0x668 && p[0x550 / 4] == (f->expected_panel_id ? f->expected_panel_id : 0x0du));
         return 0;
     }
     if (p[1] == 1001 && p[2] == 0) { f->algo_init++; return 0; }
@@ -172,7 +173,22 @@ int main(void)
     f = (struct fake){.fail_target = 1002, .fail_command = 1, .failure = 1004};
     w = worker(&f, records);
     assert(goodix_worker_prepare(&w) == 1004 && !w.initialized);
-    puts("PASS: G7 prepare, 0x458 detect retry, and FERRIRA_SDC init");
+
+    f = (struct fake){.expected_panel_id = 0x0cu};
+    w = worker(&f, records);
+    w.project = "AA262_SDC";
+    assert(!goodix_worker_prepare(&w) && f.sensor_init == 1);
+
+    f = (struct fake){.expected_panel_id = 0x0du};
+    w = worker(&f, records);
+    w.project = "0x0d";
+    assert(!goodix_worker_prepare(&w) && f.sensor_init == 1);
+
+    f = (struct fake){0};
+    w = worker(&f, records);
+    w.project = "UNKNOWN_PANEL";
+    assert(goodix_worker_prepare(&w) == -EINVAL && !w.initialized);
+    puts("PASS: G7 prepare, 0x458 detect retry, and dynamic panel ID resolution");
 
     f = (struct fake){.ids = {11, 12}, .count = 2};
     w = worker(&f, records);
@@ -230,6 +246,9 @@ int main(void)
     assert(!goodix_wire_valid(unsafe, sizeof(unsafe)));
     uint32_t short_pkt[8] = {0, 1000, 8};
     assert(!goodix_wire_valid(short_pkt, sizeof(short_pkt)));
+    uint32_t auth_pkt[0x1b0 / 4] = {0, 1000, 10};
+    assert(goodix_wire_valid(auth_pkt, sizeof(auth_pkt)));
+    assert(!goodix_wire_valid(auth_pkt, 0x130));
     puts("PASS: G7 IRQ handling and wire validation");
 
     fclose(records);
