@@ -250,7 +250,16 @@ static int worker_preload(struct worker_device *d,const char *firmware)
     if (qcomtee_memory_object_alloc(GOODIX_PRIMARY_SIZE,d->root,&d->primary)) return -ENOMEM;
     memset(qcomtee_memory_object_addr(d->primary),0,GOODIX_PRIMARY_SIZE);
     d->app=load(d->root,d->loader,firmware);
-    if (!d->app || authentication_setup(d->root,d->loader,d->app)) return -EIO;
+    if (!d->app) return -EIO;
+#ifdef GOODIX_ENVELOPE_32
+    /* Stock G7 / Delmar HAL (CaEntry::startTap) treats Keymaster HMAC setup as
+     * optional: on SM8450 QTEE, lookup of the Keymaster TA may return service=24
+     * for non-Android clients while sensor init/list/capture remain usable. */
+    if (authentication_setup(d->root,d->loader,d->app))
+        fprintf(stderr,"Goodix G7: keymaster HMAC setup unavailable, continuing\n");
+#else
+    if (authentication_setup(d->root,d->loader,d->app)) return -EIO;
+#endif
     app_ready=milliseconds();
     if (start>=0 && storage_ready>=start && app_ready>=storage_ready)
         fprintf(stderr,"Goodix preload timing ms storage=%lld app_and_key=%lld total=%lld\n",
