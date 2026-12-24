@@ -431,6 +431,11 @@ int goodix_worker_operate(struct goodix_worker *w, const char *operation, uint32
         clear(session, sizeof(session));
         active = !ret;
         if (ret) goto cleanup;
+        /* Overlap sensor wakeup (1002/9) with panel HBM illumination settle so
+         * captureImage starts immediately when "capture" arrives. cleanup:
+         * always returns the sensor to sleep (1002/8) on cancel or exit. */
+        ret = wake(w);
+        if (ret) goto cleanup;
     }
 
     w->active = active;

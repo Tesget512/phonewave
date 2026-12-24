@@ -10,6 +10,7 @@ struct fake {
     unsigned control_index;
     unsigned detect, sensor_init, algo_init, capture, read_img, add, finish_enroll, enroll_end;
     unsigned save, post_enroll, cancel, hat, start, group, sleeps, wakes, irq;
+    unsigned wakes_before_capture;
     unsigned fail_target, fail_command;
     int failure;
     uint32_t expected_panel_id;
@@ -151,6 +152,8 @@ static int control(void *opaque, char *line, size_t capacity, int timeout)
     (void)timeout;
     assert(f->control_index < 8);
     const char *command = f->controls[f->control_index++];
+    if (command && !strcmp(command, "capture"))
+        f->wakes_before_capture = f->wakes;
     if (!command) return -ECANCELED;
     assert(strlen(command) < capacity);
     strcpy(line, command);
@@ -281,7 +284,24 @@ int main(void)
     f = (struct fake){.count = 1, .ids = {11}, .fail_target = 1001, .fail_command = 2, .failure = 1008, .controls = {"capture", "rest"}};
     w = worker(&f, records);
     assert(goodix_worker_operate(&w, "verify", 0) == -ECANCELED && w.resting && f.cancel == 1 && w.sleeping && !w.code);
-    puts("PASS: G7 verification match, unknown-ID rejection, and restable miss");
+
+    /* Resident verify starts from sleeping=true: verify 1002/9 wakeup runs
+     * before "capture" (overlapped with HBM settle) and is not repeated. */
+    f = (struct fake){.count = 1, .ids = {11}, .controls = {"capture", "finish"}};
+    w = worker(&f, records);
+    w.sleeping = true;
+    assert(!goodix_worker_operate(&w, "verify", 0) && w.identifier == 11 && !w.code &&
+           f.wakes_before_capture == 1 && f.wakes == 1 && f.capture == 1 &&
+           f.sleeps == 1 && w.sleeping);
+
+    /* Early lift before "capture" still returns the woken sensor to sleep. */
+    f = (struct fake){.count = 1, .ids = {11}, .controls = {NULL}};
+    w = worker(&f, records);
+    w.sleeping = true;
+    assert(goodix_worker_operate(&w, "verify", 0) == -ECANCELED &&
+           f.wakes == 1 && f.capture == 0 && f.cancel == 1 &&
+           f.sleeps == 1 && w.sleeping);
+    puts("PASS: G7 verification match, wakeup overlap, early cancel, unknown-ID rejection, and restable miss");
 
     f = (struct fake){0};
     w = worker(&f, records);
