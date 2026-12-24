@@ -8,13 +8,13 @@ struct fake {
     uint32_t ids[10], count;
     const char *controls[8];
     unsigned control_index;
-    unsigned detect, sensor_init, algo_init, capture, read_img, add, enroll_end;
+    unsigned detect, sensor_init, algo_init, capture, read_img, add, finish_enroll, enroll_end;
     unsigned save, post_enroll, cancel, hat, start, group, sleeps, wakes, irq;
     unsigned fail_target, fail_command;
     int failure;
     uint32_t expected_panel_id;
     bool foreign, duplicate, bad_count, missing_hat, reject_hat, unknown_match;
-    bool detect_retry, enroll_end_1072;
+    bool detect_retry, enroll_end_1072, use_finish_flag;
     unsigned add_retry;
 };
 
@@ -107,8 +107,16 @@ static int exchange(void *opaque, uint32_t *p, size_t size)
         if (f->add_retry && f->add == 1) return f->add_retry;
         p[12] = GOODIX_NATIVE_GROUP;
         p[13] = 77;
-        uint16_t remaining = 0;
+        uint16_t remaining = f->use_finish_flag ? 1u : 0u;
         memcpy((char *)p + 0x3c, &remaining, 2);
+        ((uint8_t *)p)[0x158] = f->use_finish_flag ? 1u : 0u;
+        return 0;
+    }
+    if (p[1] == 1001 && p[2] == 103) {
+        uint16_t samples = 0;
+        memcpy(&samples, (char *)p + 0x38, 2);
+        f->finish_enroll++;
+        assert(p[12] == GOODIX_NATIVE_GROUP && p[13] == 77 && samples == 1u);
         return 0;
     }
     if (p[1] == 1001 && p[2] == 108) {
@@ -249,6 +257,18 @@ int main(void)
     assert(!strstr(pos_cap + 1, "UFW1 captured\n"));
     fclose(rec_enroll);
     puts("PASS: G7 enrollment sensor_ids/flag, settle retry under lit spot, enrollEnd(1072), and save");
+
+    FILE *rec_finish = tmpfile();
+    assert(rec_finish);
+    f = (struct fake){.controls = {"capture", "finish"}, .use_finish_flag = true, .enroll_end_1072 = true};
+    w = worker(&f, rec_finish);
+    assert(!goodix_worker_operate(&w, "enroll", 0) && w.identifier == 77 && f.finish_enroll == 1 && f.enroll_end == 1 && f.save == 1 && f.cancel == 1 && f.post_enroll == 1 && w.sleeping);
+    rewind(rec_finish);
+    char fin_buf[512] = {0};
+    assert(fread(fin_buf, 1, sizeof(fin_buf) - 1, rec_finish) > 0);
+    assert(strstr(fin_buf, "UFW1 sample 0 0 77 1\n") != NULL);
+    fclose(rec_finish);
+    puts("PASS: G7 reply[+0x158] triggers 1001/103 finish_enroll and clears remaining to 0");
 
     f = (struct fake){.count = 1, .ids = {11}, .controls = {"capture", "finish"}};
     w = worker(&f, records);

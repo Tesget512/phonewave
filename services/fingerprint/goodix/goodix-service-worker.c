@@ -12,6 +12,7 @@
 #include "goodix-worker-ops.h"
 #include <signal.h>
 #include <poll.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <limits.h>
 #include <sys/prctl.h>
@@ -73,6 +74,56 @@ static int64_t milliseconds(void)
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC,&now)) return -1;
     return (int64_t)now.tv_sec*1000+now.tv_nsec/1000000;
+}
+
+/* Read a positive unsigned long metric across all CPUs from sysfs and return
+ * true when the SoC exposes heterogeneous tiers (max > min). */
+static bool read_cpu_scores(const char *relpath, long ncpu,
+                            unsigned long *scores, unsigned long *min_out,
+                            unsigned long *max_out)
+{
+    unsigned long min_v=ULONG_MAX, max_v=0;
+    int valid=0;
+    for (long i=0;i<ncpu;i++) {
+        scores[i]=0;
+        char path[128];
+        snprintf(path,sizeof(path),"/sys/devices/system/cpu/cpu%ld/%s",i,relpath);
+        FILE *f=fopen(path,"re");
+        if (!f) continue;
+        unsigned long v=0;
+        if (fscanf(f,"%lu",&v)==1 && v>0) {
+            scores[i]=v;
+            if (v<min_v) min_v=v;
+            if (v>max_v) max_v=v;
+            valid++;
+        }
+        fclose(f);
+    }
+    if (valid<2 || max_v<=min_v) return false;
+    *min_out=min_v;
+    *max_out=max_v;
+    return true;
+}
+
+/* QTEE SMCs execute synchronously on the calling CPU. On asymmetric big.LITTLE
+ * SoCs, running TA init and storage callbacks on an idle little core adds
+ * several seconds of latency. Dynamically prefer higher-tier CPUs from sysfs
+ * (cpu_capacity, falling back to cpufreq/cpuinfo_max_freq when capacities are
+ * uniform) without hardcoding core indices; no-op on uniform systems. */
+static void prefer_performance_cpus(void)
+{
+    long ncpu=sysconf(_SC_NPROCESSORS_CONF);
+    if (ncpu<=1 || ncpu>CPU_SETSIZE) return;
+    unsigned long scores[CPU_SETSIZE];
+    unsigned long min_score=0, max_score=0;
+    if (!read_cpu_scores("cpu_capacity",ncpu,scores,&min_score,&max_score) &&
+        !read_cpu_scores("cpufreq/cpuinfo_max_freq",ncpu,scores,&min_score,&max_score))
+        return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (long i=0;i<ncpu;i++)
+        if (scores[i]>min_score) CPU_SET((int)i,&set);
+    if (CPU_COUNT(&set)>0) (void)sched_setaffinity(0,sizeof(set),&set);
 }
 
 static int worker_exchange(void *opaque,uint32_t *packet,size_t size)
@@ -403,6 +454,7 @@ static int worker_run(const char *firmware,const char *operation,uint32_t identi
         .project=worker_project};
     if ((enroll || !strcmp(operation,"check-enroll")) && worker_hat_fd<0 && authorization_available())
         d.operation.authorize=worker_authorize;
+    prefer_performance_cpus();
     int status=worker_preload(&d,firmware);
     /* Verification brings the sensor up and selects the templates while
      * armed, screen on or off; the sensor then sleeps until a touch, and

@@ -85,7 +85,7 @@ int goodix_wire_valid(const uint32_t *p, size_t size)
     }
     if (p[1] == 1001) {
         switch (p[2]) {
-        case 0: case 108: return size == 0xc0;
+        case 0: case 103: case 108: return size == 0xc0;
         case 1: return size == 0x200;
         case 2: return size == 0x240;
         default: return 0;
@@ -300,9 +300,28 @@ static bool enrollment_fatal(int status)
     return status == 1058 || status == 1059 || status == 1142 || status == 1182;
 }
 
+/* GF_DELMAR_CMD_ALGO_FINISH_ENROLL (1001/103, 0xc0 bytes):
+ * On G7 (g_algo_config[+0x15e] == 2), normalEnrollImage rewrites remaining
+ * from 0 back to 1 and sets reply[+0x158] = 1 when the template reaches its
+ * final sample. Stock DelmarFingerprintCore::onAfterEnrollAlgo then invokes
+ * 1001/103 with gid at +0x30, fid at +0x34, and non-zero remaining at +0x38
+ * so the TA calls gf_fingerlist_add_finger and commits the new finger. */
+static int finish_enroll(struct goodix_worker *w, uint32_t gid, uint32_t id, uint16_t left)
+{
+    uint32_t packet[0xc0 / 4] = {0, 1001, 103};
+    uint16_t samples = left ? left : 1u;
+    packet[0x30 / 4] = gid;
+    packet[0x34 / 4] = id;
+    memcpy((uint8_t *)packet + 0x38, &samples, sizeof(samples));
+    int ret = send_packet(w, packet, sizeof(packet));
+    clear(packet, sizeof(packet));
+    return ret;
+}
+
 /* DelmarAlgo::normalEnrollImage (1001/1, 0x200 bytes):
  * req has u64 sensor_ids at +0xc0 and u8 reset flag at +0xc8;
- * reply has gid at +0x30, fid at +0x34, remaining samples u16 at +0x3c. */
+ * reply has gid at +0x30, fid at +0x34, remaining samples u16 at +0x3c,
+ * and finish-enroll flag u8 at +0x158. */
 static int add_image(struct goodix_worker *w, uint32_t *remaining, uint32_t *id)
 {
     uint64_t sensor_ids = G7_SINGLE_SENSOR_IDS;
@@ -310,15 +329,31 @@ static int add_image(struct goodix_worker *w, uint32_t *remaining, uint32_t *id)
     memcpy((uint8_t *)packet + 0xc0, &sensor_ids, sizeof(sensor_ids));
     ((uint8_t *)packet)[0xc8] = 1u;
     int ret = send_packet(w, packet, sizeof(packet));
+    uint32_t gid = 0, fid = 0;
+    uint16_t left = 0;
+    uint8_t finish_ready = 0;
     if (!ret) {
-        uint32_t gid = packet[0x30 / 4];
-        uint32_t fid = packet[0x34 / 4];
-        uint16_t left = 0;
+        gid = packet[0x30 / 4];
+        fid = packet[0x34 / 4];
         memcpy(&left, (uint8_t *)packet + 0x3c, 2);
+        finish_ready = ((uint8_t *)packet)[0x158];
         if (gid != GOODIX_NATIVE_GROUP || left > 100 || !fid) ret = -EPROTO;
-        else { *remaining = left; *id = fid; }
     }
     clear(packet, sizeof(packet));
+    if (!ret) {
+        fprintf(stderr, "Goodix G7 enroll sample remaining=%u finish=%u\n",
+                (unsigned)left, (unsigned)finish_ready);
+        if (finish_ready) {
+            ret = finish_enroll(w, gid, fid, left);
+            if (!ret) {
+                *remaining = 0;
+                *id = fid;
+            }
+        } else {
+            *remaining = left;
+            *id = fid;
+        }
+    }
     return ret;
 }
 
