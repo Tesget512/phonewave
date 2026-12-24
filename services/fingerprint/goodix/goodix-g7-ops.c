@@ -23,6 +23,9 @@
 #define G7_ERR_RETRY_DETECT 1112
 /* DelmarAlgo::enrollEnd treats 0x430 (1072) as success. */
 #define G7_ERR_ENROLL_END_OK 1072
+/* DelmarHalUtils::calculateCircleSensorPriority: 1-based sensor ID bitmask for
+ * a single-sensor G7 module, required by captureImage/readImage/normalEnroll/Auth. */
+#define G7_SINGLE_SENSOR_IDS 1ull
 
 static void clear(void *data, size_t size)
 {
@@ -30,11 +33,9 @@ static void clear(void *data, size_t size)
     while (size--) *p++ = 0;
 }
 
-/* Resolve the panel ID at init_cmd + 0x550 from sensor.conf's Project=
- * (explicit numeric panel ID or stock CustomizedSensor panel name), falling
- * back to local device configuration (/etc/denial/fingerprint.json panel_name
- * or devicetree compatible) when Project= is omitted. Never silently guesses
- * another phone's panel ID. */
+/* Resolve the TA panel ID at init_cmd + 0x550 strictly from sensor.conf's
+ * Project= (explicit numeric panel ID or stock CustomizedSensor panel name).
+ * Never hardcode device-tree or local-file model fallbacks in the worker. */
 static int panel_id_from_name(const char *project, uint32_t *panel_id)
 {
     if (!project || !*project) return -EINVAL;
@@ -55,59 +56,15 @@ static int panel_id_from_name(const char *project, uint32_t *panel_id)
     if (!strcmp(project, "AD119_SAMSUNG")) { *panel_id = 8u; return 0; }
     if (!strcmp(project, "RA352_SAMSUNG")) { *panel_id = 9u; return 0; }
     if (!strcmp(project, "AA262_SDC"))     { *panel_id = 0x0cu; return 0; }
-    if (!strcmp(project, "FERRIRA_SDC") || !strcmp(project, "ferrari") ||
-        !strcmp(project, "21631") || !strcmp(project, "samsung,s6e3hc3")) {
-        *panel_id = 0x0du;
-        return 0;
-    }
+    if (!strcmp(project, "FERRIRA_SDC"))   { *panel_id = 0x0du; return 0; }
     if (!strcmp(project, "AA437_SDC"))     { *panel_id = 0x0eu; return 0; }
     if (!strcmp(project, "AA439_SDC"))     { *panel_id = 0x0fu; return 0; }
     return -EINVAL;
 }
 
-static int panel_id_from_local_config(uint32_t *panel_id)
-{
-    char buf[4096];
-    int fd = open("/etc/denial/fingerprint.json", O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        ssize_t n = read(fd, buf, sizeof(buf) - 1);
-        close(fd);
-        if (n > 0) {
-            buf[n] = '\0';
-            const char *key = strstr(buf, "\"panel_name\"");
-            const char *colon = key ? strchr(key + 12, ':') : NULL;
-            const char *q1 = colon ? strchr(colon, '"') : NULL;
-            const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
-            if (q1 && q2 && (size_t)(q2 - q1 - 1) < 64) {
-                char panel[64];
-                size_t len = (size_t)(q2 - q1 - 1);
-                memcpy(panel, q1 + 1, len);
-                panel[len] = '\0';
-                if (!panel_id_from_name(panel, panel_id)) return 0;
-            }
-        }
-    }
-    fd = open("/sys/firmware/devicetree/base/compatible", O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        ssize_t n = read(fd, buf, sizeof(buf) - 1);
-        close(fd);
-        if (n > 0) {
-            buf[n] = '\0';
-            for (ssize_t off = 0; off < n; ) {
-                const char *entry = buf + off;
-                size_t len = strlen(entry);
-                if (!strcmp(entry, "realme,ferrari")) { *panel_id = 0x0du; return 0; }
-                off += (ssize_t)len + 1;
-            }
-        }
-    }
-    return -EINVAL;
-}
-
 static int resolve_panel_id(const char *project, uint32_t *panel_id)
 {
-    if (project && *project) return panel_id_from_name(project, panel_id);
-    return panel_id_from_local_config(panel_id);
+    return panel_id_from_name(project, panel_id);
 }
 
 int goodix_wire_valid(const uint32_t *p, size_t size)
@@ -254,19 +211,22 @@ int goodix_worker_database(struct goodix_worker *w)
     return ret;
 }
 
-/* DelmarSensor::captureImage (1002/3, 0x168 bytes) followed by
- * DelmarSensor::readImage (1002/101, 0x200 bytes) for enrollment (mode 1)
- * or verification (mode 2). */
+/* DelmarSensor::captureImage (1002/3, 0x168 bytes, u64 sensor_ids at +0xc0)
+ * followed by DelmarSensor::readImage (1002/101, 0x200 bytes, u64 sensor_ids
+ * at +0x30) for enrollment (mode 1) or verification (mode 2). */
 static int sensor_capture(struct goodix_worker *w, uint32_t mode)
 {
     int ret = wake(w);
+    uint64_t sensor_ids = G7_SINGLE_SENSOR_IDS;
     uint32_t capture[0x168 / 4] = {0, 1002, 3};
     capture[0x30 / 4] = 0;
     capture[0x34 / 4] = mode;
+    memcpy((uint8_t *)capture + 0xc0, &sensor_ids, sizeof(sensor_ids));
     if (!ret) ret = send_packet(w, capture, sizeof(capture));
     clear(capture, sizeof(capture));
     if (!ret) {
         uint32_t read_img[0x200 / 4] = {0, 1002, 101};
+        memcpy((uint8_t *)read_img + 0x30, &sensor_ids, sizeof(sensor_ids));
         ret = send_packet(w, read_img, sizeof(read_img));
         clear(read_img, sizeof(read_img));
     }
@@ -341,10 +301,14 @@ static bool enrollment_fatal(int status)
 }
 
 /* DelmarAlgo::normalEnrollImage (1001/1, 0x200 bytes):
+ * req has u64 sensor_ids at +0xc0 and u8 reset flag at +0xc8;
  * reply has gid at +0x30, fid at +0x34, remaining samples u16 at +0x3c. */
 static int add_image(struct goodix_worker *w, uint32_t *remaining, uint32_t *id)
 {
+    uint64_t sensor_ids = G7_SINGLE_SENSOR_IDS;
     uint32_t packet[0x200 / 4] = {0, 1001, 1};
+    memcpy((uint8_t *)packet + 0xc0, &sensor_ids, sizeof(sensor_ids));
+    ((uint8_t *)packet)[0xc8] = 1u;
     int ret = send_packet(w, packet, sizeof(packet));
     if (!ret) {
         uint32_t gid = packet[0x30 / 4];
@@ -370,10 +334,14 @@ static int enroll_end(struct goodix_worker *w, uint32_t id)
 }
 
 /* DelmarAlgo::normalAuthImage (1001/2, 0x240 bytes):
+ * req has u64 sensor_ids at +0x120 and u8 flag at +0x128;
  * match reply has gid at +0x40, fid at +0x44, returned HAT at +0x50. */
 static int compare(struct goodix_worker *w, uint32_t *id, uint32_t *code)
 {
+    uint64_t sensor_ids = G7_SINGLE_SENSOR_IDS;
     uint32_t packet[0x240 / 4] = {0, 1001, 2};
+    memcpy((uint8_t *)packet + 0x120, &sensor_ids, sizeof(sensor_ids));
+    ((uint8_t *)packet)[0x128] = 1u;
     int ret = send_packet(w, packet, sizeof(packet));
     if (ret == 1008) { *id = 0; *code = 1; ret = 0; }
     else if (ret == 1011 || ret == 1013 || ret == 1014 || ret == 1104 || ret == 1112) {
@@ -440,9 +408,9 @@ int goodix_worker_operate(struct goodix_worker *w, const char *operation, uint32
         if (ret) break;
         uint32_t remaining = last_remaining, id = 0, code = 3;
         ret = sensor_capture(w, enroll ? 1u : 2u);
-        if (!ret) ret = record(w, "UFW1 captured");
         if (!ret && enroll) {
-            /* Re-take up to twice if the finger was still settling on the sensor. */
+            /* Keep HBM and the optical spot lit across settle re-takes; emit
+             * UFW1 captured only after no further sensor_capture() will run. */
             for (unsigned take = 0;; take++) {
                 ret = add_image(w, &remaining, &id);
                 if ((ret != 1011 && ret != 1013 && ret != 1104) || take == 2) break;
@@ -452,8 +420,10 @@ int goodix_worker_operate(struct goodix_worker *w, const char *operation, uint32
             }
             if (!ret) code = 0;
             else if (ret > 0 && !enrollment_fatal(ret)) ret = 0;
+            if (!ret) ret = record(w, "UFW1 captured");
         } else if (!ret) {
-            ret = compare(w, &id, &code);
+            ret = record(w, "UFW1 captured");
+            if (!ret) ret = compare(w, &id, &code);
         }
         if (ret || remaining > last_remaining) { if (!ret) ret = -EPROTO; break; }
         if (enroll && !code && !w->total) w->total = remaining + 1;

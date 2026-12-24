@@ -72,12 +72,12 @@ static int storage_name(const char *path,char name[80])
     static const char *g7_ro_prefixes[]={
         "gf_cali_","gf_fleshbase_","gf_darkbase_","gf_otp_",
         "gf_nocf_fleshbase_","gf_nocf_darkbase_","gf_fake_base_",
-        "gf_preprocess_","gf_flocbase_","gf_lb_fleshbase_","gf_lb_darkbase_",
+        "gf_preprocess_","gf_lb_fleshbase_","gf_lb_darkbase_",
         "gf_lb_nocf_fleshbase_","gf_lb_nocf_darkbase_","gf_lb_fake_base_",
         "gf_dec_expo_fake_base_","gf_pt_data.so"
     };
     static const char *g7_cow_prefixes[]={
-        "gf_persist.so","autoCalibrationParams.so"
+        "gf_persist.so","autoCalibrationParams.so","gf_flocbase_"
     };
     if (!memchr(path,0,TZ_CM_MAX_NAME_LEN)) {errno=EINVAL;return -1;}
     for (size_t j=0;j<sizeof(persist)/sizeof(*persist);j++) {

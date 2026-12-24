@@ -86,16 +86,23 @@ static int exchange(void *opaque, uint32_t *p, size_t size)
         return 0;
     }
     if (p[1] == 1002 && p[2] == 3) {
+        uint64_t sensor_ids = 0;
+        memcpy(&sensor_ids, (uint8_t *)p + 0xc0, sizeof(sensor_ids));
         f->capture++;
-        assert(p[12] == 0 && (p[13] == 1 || p[13] == 2));
+        assert(p[12] == 0 && (p[13] == 1 || p[13] == 2) && sensor_ids == 1ull);
         return 0;
     }
     if (p[1] == 1002 && p[2] == 101) {
+        uint64_t sensor_ids = 0;
+        memcpy(&sensor_ids, (uint8_t *)p + 0x30, sizeof(sensor_ids));
         f->read_img++;
-        assert(f->read_img == f->capture);
+        assert(f->read_img == f->capture && sensor_ids == 1ull);
         return 0;
     }
     if (p[1] == 1001 && p[2] == 1) {
+        uint64_t sensor_ids = 0;
+        memcpy(&sensor_ids, (uint8_t *)p + 0xc0, sizeof(sensor_ids));
+        assert(sensor_ids == 1ull && ((uint8_t *)p)[0xc8] == 1u);
         f->add++;
         if (f->add_retry && f->add == 1) return f->add_retry;
         p[12] = GOODIX_NATIVE_GROUP;
@@ -110,6 +117,9 @@ static int exchange(void *opaque, uint32_t *p, size_t size)
         return f->enroll_end_1072 ? 1072 : 0;
     }
     if (p[1] == 1001 && p[2] == 2) {
+        uint64_t sensor_ids = 0;
+        memcpy(&sensor_ids, (uint8_t *)p + 0x120, sizeof(sensor_ids));
+        assert(sensor_ids == 1ull && ((uint8_t *)p)[0x128] == 1u);
         p[0x40 / 4] = GOODIX_NATIVE_GROUP;
         p[0x44 / 4] = f->unknown_match ? 999 : f->ids[0];
         memset((char *)p + 0x50, 0xbb, GOODIX_HAT_SIZE);
@@ -156,7 +166,7 @@ static struct goodix_worker worker(struct fake *f, FILE *records)
         .control = control,
         .hat = hat,
         .records = records,
-        .project = "ferrari",
+        .project = "FERRIRA_SDC",
     };
 }
 
@@ -188,7 +198,12 @@ int main(void)
     w = worker(&f, records);
     w.project = "UNKNOWN_PANEL";
     assert(goodix_worker_prepare(&w) == -EINVAL && !w.initialized);
-    puts("PASS: G7 prepare, 0x458 detect retry, and dynamic panel ID resolution");
+
+    f = (struct fake){0};
+    w = worker(&f, records);
+    w.project = NULL;
+    assert(goodix_worker_prepare(&w) == -EINVAL && !w.initialized);
+    puts("PASS: G7 prepare, 0x458 detect retry, and strict Project= panel ID resolution");
 
     f = (struct fake){.ids = {11, 12}, .count = 2};
     w = worker(&f, records);
@@ -219,10 +234,21 @@ int main(void)
     assert(!goodix_worker_operate(&w, "check-enroll", 0) && f.start == 1 && !f.capture && !f.save && f.cancel == 1 && f.post_enroll == 1);
     puts("PASS: G7 HAT authorization and check-enroll");
 
+    FILE *rec_enroll = tmpfile();
+    assert(rec_enroll);
     f = (struct fake){.controls = {"capture", "finish"}, .add_retry = 1013, .enroll_end_1072 = true};
-    w = worker(&f, records);
+    w = worker(&f, rec_enroll);
     assert(!goodix_worker_operate(&w, "enroll", 0) && w.identifier == 77 && f.capture == 2 && f.read_img == 2 && f.add == 2 && f.enroll_end == 1 && f.save == 1 && f.cancel == 1 && f.post_enroll == 1 && w.sleeping);
-    puts("PASS: G7 enrollment capture+read, settle retry, enrollEnd(1072), and save");
+    rewind(rec_enroll);
+    char rec_buf[512] = {0};
+    size_t rec_len = fread(rec_buf, 1, sizeof(rec_buf) - 1, rec_enroll);
+    assert(rec_len > 0);
+    const char *pos_cap = strstr(rec_buf, "UFW1 captured\n");
+    const char *pos_smp = strstr(rec_buf, "UFW1 sample 0 0 77 1\n");
+    assert(pos_cap && pos_smp && pos_cap < pos_smp);
+    assert(!strstr(pos_cap + 1, "UFW1 captured\n"));
+    fclose(rec_enroll);
+    puts("PASS: G7 enrollment sensor_ids/flag, settle retry under lit spot, enrollEnd(1072), and save");
 
     f = (struct fake){.count = 1, .ids = {11}, .controls = {"capture", "finish"}};
     w = worker(&f, records);

@@ -34,6 +34,8 @@ int main(int argc,char **argv)
     assert(fd>=0 && write(fd,"g7-otp",6)==6);close(fd);
     fd=openat(s.calibration,"gf_persist.so",O_WRONLY|O_CREAT|O_EXCL,0600);
     assert(fd>=0 && write(fd,"orig-p",6)==6);close(fd);
+    fd=openat(s.calibration,"gf_flocbase_0.so",O_WRONLY|O_CREAT|O_EXCL,0600);
+    assert(fd>=0 && write(fd,"floc-0",6)==6);close(fd);
     char input[256],name[80];
     assert(storage_name(path(input,"/persist/goodix/cali_data_0.so"),name)==0);
     fd=storage_openat(&s,input,O_RDONLY);assert(fd>=0);close(fd);
@@ -57,6 +59,13 @@ int main(int argc,char **argv)
     assert(storage_unlink(&s,input)==0);
     fd=openat(s.calibration,"gf_persist.so",O_RDONLY);
     memset(pbuf,0,sizeof(pbuf));assert(fd>=0 && read(fd,pbuf,6)==6 && !strcmp(pbuf,"orig-p"));close(fd);
+    /* G7 gf_flocbase_* also uses CoW so runtime base updates do not fail with EROFS. */
+    assert(storage_name(path(input,"/mnt/vendor/persist/fingerprint/gf_flocbase_0.so"),name)==2);
+    fd=storage_openat(&s,input,O_RDONLY);
+    memset(pbuf,0,sizeof(pbuf));assert(fd>=0 && read(fd,pbuf,6)==6 && !strcmp(pbuf,"floc-0"));close(fd);
+    assert(storage_unlink(&s,input)==0);
+    fd=openat(s.calibration,"gf_flocbase_0.so",O_RDONLY);
+    memset(pbuf,0,sizeof(pbuf));assert(fd>=0 && read(fd,pbuf,6)==6 && !strcmp(pbuf,"floc-0"));close(fd);
     static const char *bad[]={"/etc/shadow","/data/vendor/goodix/../calibration/cali_data_0.so","/data/vendor/goodix/.hidden", "/persist/goodix/not-calibration", "/mnt/vendor/persist/fingerprint/not-calibration", "/data/vendor/goodix/sub/file"};
     for (unsigned i=0;i<sizeof(bad)/sizeof(*bad);i++) assert(storage_name(path(input,bad[i]),name)<0);
     memset(input,'x',sizeof(input));assert(storage_name(input,name)<0);
