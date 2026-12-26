@@ -781,6 +781,7 @@ last.
 | Battery | works | 2026-12-26, v7.4, probe | `qcom-battmgr` |
 | Wi-Fi | works | 2026-12-26, v7.4, user | WCN6856 (`ath11k`) with stock `amss20.bin` + ODM `bdwlang.elf` BDF; AP hotspot verified on `wlp1s0` |
 | Bluetooth | works | 2026-12-26, v7.4, user | WCN6856 UART20 (`btqca`) |
+| NFC | works | 2026-12-26, v7.4, user | NXP SN100T (`i2c9@28`, `nxp-nci_i2c` with `clkreq` GPIO 35); `neard`/`nfctool` `DEV_UP`, RF polling, and contactless transit card activation (`Tags: [ tag0 ]`) verified |
 | Speakers | works | 2026-12-26, v7.4, user | Dual TFA9874 via AudioReach `Realme-GT2-Pro.m4` and UCM2 |
 | Microphones | works | 2026-12-26, v7.4, user | WCD9385 analog mics |
 | Mobile data | works | 2026-12-26, v7.4, user | 5G NR / LTE via `dmail` (SM8450 IPA v5.1 rx=2, tx=23) |
