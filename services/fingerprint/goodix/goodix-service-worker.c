@@ -18,6 +18,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/utsname.h>
 
 /* The assembled trusted app this worker's packets are for: the NX809J's,
  * or the Edge 40 Pro's optical SZ app (goodix-sz-worker). */
@@ -50,10 +51,39 @@ static void resident_notify(const char *message);
 static void worker_heartbeat(void) {if (resident_active) resident_notify("WATCHDOG=1");}
 static void stop_worker(int signal_number) { (void)signal_number; worker_stopping=1; }
 
-/* From the options (worker_options). */
+/* From the options (worker_options), or Project= in the kernel tail's sensor.conf. */
 static const char *worker_project;
+static char worker_project_buf[64];
 static int worker_hat_fd=-1;
 static bool worker_own_gpfs;
+
+static void load_default_project(void)
+{
+    if (worker_project) return;
+    struct utsname u;
+    if (uname(&u)) return;
+    char path[256];
+    snprintf(path,sizeof(path),"/usr/lib/modules/%s/fingerprint/sensor.conf",u.release);
+    FILE *f=fopen(path,"re");
+    if (!f) return;
+    char line[256];
+    while (fgets(line,sizeof(line),f)) {
+        char *p=line;
+        while (*p==' ' || *p=='\t') p++;
+        if (strncmp(p,"Project=",8)) continue;
+        p+=8;
+        while (*p==' ' || *p=='\t') p++;
+        size_t n=strcspn(p,"\r\n#");
+        while (n && (p[n-1]==' ' || p[n-1]=='\t')) n--;
+        if (n && n<sizeof(worker_project_buf)) {
+            memcpy(worker_project_buf,p,n);
+            worker_project_buf[n]='\0';
+            worker_project=worker_project_buf;
+        }
+        break;
+    }
+    fclose(f);
+}
 
 struct worker_device {
     struct qcomtee_object *root,*env,*loader,*app,*primary;
@@ -521,6 +551,7 @@ static int worker_options(int *argc,char ***argv)
 int main(int argc,char **argv)
 {
     if (worker_options(&argc,&argv)) return 2;
+    load_default_project();
     bool deleting=argc==4 && !strcmp(argv[1],"delete"),serving=argc==3 && !strcmp(argv[1],"serve");
     if (geteuid()!=0 || (argc!=3 && !deleting)) return 2;
     const char *operation=argv[1];

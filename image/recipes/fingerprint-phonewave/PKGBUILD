@@ -274,8 +274,8 @@ package_fingerprint-phonewave() {
   # The units below run on the phones whose boot tail asks for them:
   # tail-units says when (image/rootfs, phonewave-tail).
   install -Dm644 "$_src/tail-units" "$pkgdir/usr/lib/phonewave/tail-units/fingerprint-phonewave"
-  # Goodix's PIN provider and secure storage.
-  install -Dm644 "$_src"/goodix/system/{goodix-secure-storage.service,goodix-gatekeeper.socket,goodix-gatekeeper@.service} \
+  # Goodix's PIN provider, secure storage, and G7 resident session.
+  install -Dm644 "$_src"/goodix/system/{goodix-secure-storage.service,goodix-gatekeeper.socket,goodix-gatekeeper@.service,goodix-g7-resident.service} \
     -t "$pkgdir/usr/lib/systemd/system"
   # The G6's resident session.
   install -Dm644 "$_src/g6/system/g6-resident.service" -t "$pkgdir/usr/lib/systemd/system"
