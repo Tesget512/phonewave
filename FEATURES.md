@@ -778,7 +778,7 @@ last.
 | USB device | works | 2026-12-26, v7.4, probe | USB gadget CDC ECM + `ttyGS0` serial console |
 | Charging | works | 2026-12-26, v7.4, probe | `qcom-battmgr` charging and battery telemetry |
 | Battery | works | 2026-12-26, v7.4, probe | `qcom-battmgr` |
-| Wi-Fi | works | 2026-12-26, v7.4, user | WCN6856 (`ath11k`) with stock `amss20.bin` + ODM `bdwlang.elf` BDF |
+| Wi-Fi | works | 2026-12-26, v7.4, user | WCN6856 (`ath11k`) with stock `amss20.bin` + ODM `bdwlang.elf` BDF; AP hotspot verified on `wlp1s0` |
 | Bluetooth | works | 2026-12-26, v7.4, user | WCN6856 UART20 (`btqca`) |
 | Speakers | works | 2026-12-26, v7.4, user | Dual TFA9874 via AudioReach `Realme-GT2-Pro.m4` and UCM2 |
 | Microphones | works | 2026-12-26, v7.4, user | WCD9385 analog mics |
@@ -788,6 +788,8 @@ last.
 | Cameras | works | 2026-12-26, v7.4, probe | All 4 sensors via SM8450 CAMSS + `braun` (IMX766 1x + AK7375 VCM, S5KJN1 0.6x, IMX615 front, GC02M1 microscope) |
 | Video decode | works | 2026-12-26, v7.4, probe | Iris VPU20 (`vpu20_4v.mbn`) |
 | Fingerprint | works | 2026-12-26, v7.4, user | Goodix G7 (Delmar) optical UDFPS via QTEE `goodix-g7-worker` + `/dev/fp_illumination` + post-auth self-learning |
+| Lock PIN | works | 2026-12-26, v7.4, user | Hardware Gatekeeper over `/dev/qseecom_app` (`gatekeeper=qseecom`, `qseecom-secure-storage` with `QSEECOM_NO_GPFS=1`) |
+| Encryption | works | 2026-12-26, v7.4, probe | UFS inline crypto (`qcom-ice` v3.2.1) + TrustZone KeyMint v200 (`keymint=qcom-qseecom`, `qcom-qseecom-keymint-selftest` 13/13 checks passed) |
 | Sensors | works | 2026-12-26, v7.4, probe | SLPI via `hexagonrpcd@sdsp` |
 | Sleep | works | 2026-12-26, v7.4, probe | `s2idle` with `70-phone-sleep.conf` |
 | Denial | works | 2026-12-26, v7.4, user | Denial v0.7.12 Wayland compositor + Flutter shell |
