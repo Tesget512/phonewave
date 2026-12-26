@@ -775,7 +775,8 @@ last.
 | Keys | works | 2026-12-26, v7.4, user | Power and volume keys |
 | Haptics | works | 2026-12-26, v7.4, user | SLA0815 LRA via `qcom-hv-haptics` and `hapticd` |
 | Storage | works | 2026-12-26, v7.4, probe | Samsung KLUEG8UHDC-B0E1 256 GB UFS 3.1 (all 6 LUNs online) |
-| USB device | works | 2026-12-26, v7.4, probe | USB gadget CDC ECM + `ttyGS0` serial console |
+| USB device | works | 2026-12-26, v7.4, user | USB gadget CDC ECM + `ttyGS0` serial console; USB 2.0 only (no DisplayPort Alt Mode) |
+| USB host | works | 2026-12-26, v7.4, user | USB-C OTG verified with 2.4 GHz HID mouse/receiver (`qcom_battmgr` SM8450 PMIC VBUS boost + `xhci-hcd`, clean unplug teardown) |
 | Charging | works | 2026-12-26, v7.4, probe | `qcom-battmgr` charging and battery telemetry |
 | Battery | works | 2026-12-26, v7.4, probe | `qcom-battmgr` |
 | Wi-Fi | works | 2026-12-26, v7.4, user | WCN6856 (`ath11k`) with stock `amss20.bin` + ODM `bdwlang.elf` BDF; AP hotspot verified on `wlp1s0` |
