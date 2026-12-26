@@ -80,6 +80,7 @@ int goodix_wire_valid(const uint32_t *p, size_t size)
         case 6: return size == 0x110;
         case 7: return size == 0x108;
         case 10: return size == 0x1b0;
+        case 12: return size == 0x150;
         default: return 0;
         }
     }
@@ -368,24 +369,100 @@ static int enroll_end(struct goodix_worker *w, uint32_t id)
     return ret == G7_ERR_ENROLL_END_OK ? 0 : ret;
 }
 
+/* Context carried from normalAuthImage (1001/2) into splitPostAuthFlow (1000/12). */
+struct g7_post_auth {
+    bool valid;
+    uint32_t auth_id;
+    uint32_t study_param;
+    uint32_t gid;
+    uint32_t fid;
+};
+
+/* Stock DelmarFingerprintCore::needRetryByResult + optical settle errors
+ * where re-taking under the still-lit HBM circle recovers initial finger-down
+ * or shifted-angle misses. */
+static bool verify_retryable(int status)
+{
+    switch (status) {
+    case 1008: /* GF_ERROR_NOT_MATCH (often initial finger-down blur/angle) */
+    case 1011:
+    case 1013:
+    case 1014:
+    case 1104:
+    case 1112:
+    case 1136: /* 0x470 */
+    case 1137: /* 0x471 */
+    case 1147: /* 0x47b */
+    case 1164: /* 0x48c */
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* DelmarFingerprintCore::splitPostAuthFlow (1000/12, 0x150 bytes):
+ * feeds a matched capture into the TA's self-learning algorithm (step=3) so
+ * templates gradually adapt to different finger angles and skin conditions.
+ * When reply[+0x40] is non-zero, persist via saveTemplates (1000/9). */
+static void post_auth_study(struct goodix_worker *w, const struct g7_post_auth *p)
+{
+    if (!p || !p->valid) return;
+    uint32_t packet[0x150 / 4] = {0, 1000, 12};
+    packet[0x30 / 4] = p->auth_id;
+    packet[0x34 / 4] = p->study_param;
+    packet[0x38 / 4] = p->gid;
+    packet[0x3c / 4] = p->fid;
+    ((uint8_t *)packet)[0xc8] = 3u;
+    ((uint8_t *)packet)[0xc9] = 0u;
+    int ret = send_packet(w, packet, sizeof(packet));
+    uint8_t updated = !ret ? ((uint8_t *)packet)[0x40] : 0u;
+    clear(packet, sizeof(packet));
+    fprintf(stderr, "Goodix G7 post-auth study fid=%u ret=%d updated=%u\n",
+            p->fid, ret, (unsigned)updated);
+    if (!ret && updated) {
+        uint32_t save[0xb8 / 4] = {0, 1000, 9};
+        save[0x30 / 4] = p->gid;
+        save[0x34 / 4] = p->fid;
+        int sret = send_packet(w, save, sizeof(save));
+        clear(save, sizeof(save));
+        fprintf(stderr, "Goodix G7 post-auth save fid=%u ret=%d\n", p->fid, sret);
+    }
+}
+
 /* DelmarAlgo::normalAuthImage (1001/2, 0x240 bytes):
  * req has u64 sensor_ids at +0x120 and u8 flag at +0x128;
- * match reply has gid at +0x40, fid at +0x44, returned HAT at +0x50. */
-static int compare(struct goodix_worker *w, uint32_t *id, uint32_t *code)
+ * match reply has auth_id at +0x30, study_param at +0x3c, gid at +0x40,
+ * fid at +0x44, returned HAT at +0x50. */
+static int compare(struct goodix_worker *w, uint32_t *id, uint32_t *code,
+                   int *raw_status, struct g7_post_auth *post)
 {
     uint64_t sensor_ids = G7_SINGLE_SENSOR_IDS;
     uint32_t packet[0x240 / 4] = {0, 1001, 2};
     memcpy((uint8_t *)packet + 0x120, &sensor_ids, sizeof(sensor_ids));
     ((uint8_t *)packet)[0x128] = 1u;
+    if (post) memset(post, 0, sizeof(*post));
     int ret = send_packet(w, packet, sizeof(packet));
+    if (raw_status) *raw_status = ret;
     if (ret == 1008) { *id = 0; *code = 1; ret = 0; }
-    else if (ret == 1011 || ret == 1013 || ret == 1014 || ret == 1104 || ret == 1112) {
+    else if (ret == 1011 || ret == 1013 || ret == 1014 || ret == 1104 ||
+             ret == 1112 || ret == 1136 || ret == 1137 || ret == 1147 ||
+             ret == 1164) {
         *id = 0; *code = 3; ret = 0;
     } else if (!ret) {
         uint32_t gid = packet[0x40 / 4];
         uint32_t fid = packet[0x44 / 4];
         if (gid != GOODIX_NATIVE_GROUP || !contains(w->ids, w->count, fid)) ret = -EPROTO;
-        else { *id = fid; *code = 0; }
+        else {
+            *id = fid;
+            *code = 0;
+            if (post) {
+                post->valid = true;
+                post->auth_id = packet[0x30 / 4];
+                post->study_param = packet[0x3c / 4];
+                post->gid = gid;
+                post->fid = fid;
+            }
+        }
     }
     clear(packet, sizeof(packet)); /* Includes the returned authentication token. */
     return ret;
@@ -447,6 +524,7 @@ int goodix_worker_operate(struct goodix_worker *w, const char *operation, uint32
         w->waiting = false;
         if (ret) break;
         uint32_t remaining = last_remaining, id = 0, code = 3;
+        struct g7_post_auth post = {0};
         ret = sensor_capture(w, enroll ? 1u : 2u);
         if (!ret && enroll) {
             /* Keep HBM and the optical spot lit across settle re-takes; emit
@@ -462,8 +540,19 @@ int goodix_worker_operate(struct goodix_worker *w, const char *operation, uint32
             else if (ret > 0 && !enrollment_fatal(ret)) ret = 0;
             if (!ret) ret = record(w, "UFW1 captured");
         } else if (!ret) {
-            ret = record(w, "UFW1 captured");
-            if (!ret) ret = compare(w, &id, &code);
+            /* Keep HBM illumination lit across up to two quick settle re-takes
+             * when initial finger-down or shifted-angle capture returns 1008 or
+             * a transient optical image error. */
+            for (unsigned take = 0;; take++) {
+                int raw_status = 0;
+                ret = compare(w, &id, &code, &raw_status, &post);
+                if (ret || !code || !verify_retryable(raw_status) || take == 2) break;
+                int again = sensor_capture(w, 2u);
+                fprintf(stderr, "Goodix G7 verify image %d taken again: %d\n",
+                        raw_status, again);
+                if (again) break;
+            }
+            if (!ret) ret = record(w, "UFW1 captured");
         }
         if (ret || remaining > last_remaining) { if (!ret) ret = -EPROTO; break; }
         if (enroll && !code && !w->total) w->total = remaining + 1;
@@ -474,7 +563,12 @@ int goodix_worker_operate(struct goodix_worker *w, const char *operation, uint32
         }
         ret = control(w, "finish", verify && code);
         if (ret) break;
-        if (!enroll) { w->code = code; w->identifier = id; break; }
+        if (!enroll) {
+            w->code = code;
+            w->identifier = id;
+            if (!code && post.valid) post_auth_study(w, &post);
+            break;
+        }
         if (!code && !remaining) {
             if (!id || contains(old_ids, old_count, id)) { ret = -EPROTO; break; }
             ret = enroll_end(w, id);
